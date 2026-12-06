@@ -20,7 +20,9 @@ def test_batch_migration_converts_shape_and_clears_flag(client):
     assert len(body["migrated"]) == 2
     assert body["conflicts"] == []
     assert body["remainingLegacy"] == 4
-    assert body["running"] is True
+    # A manual batch never switches the background worker on by itself.
+    assert body["running"] is False
+    assert body["paused"] is False
 
     # Re-stored rows are v2 with cap nested, keep their name and bump version.
     r = client.get("/api/v2/nodedrainpolicies/drain-critical")

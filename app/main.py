@@ -40,8 +40,9 @@ async def lifespan(app: FastAPI):
     worker_handle = worker.MigrationWorker()
     if os.environ.get("MIGRATION_AUTOSTART", "1") == "1":
         with db.write_tx() as conn:
-            if repository.count_legacy(conn) > 0:
-                repository.set_migration_running(conn, True)
+            # Resume a first-run or interrupted-while-running migration, but
+            # never override an operator pause (paused survives restarts).
+            repository.autostart_if_unpaused(conn)
     # The thread always runs; it simply idles while migration_state.running=0,
     # so /admin/migration/start can wake it at any time (also after restart).
     worker_handle.start()
@@ -216,7 +217,9 @@ def v1_put(
           tags=["admin 迁移管理"])
 def admin_batch(batch_size: int = Query(default=2, ge=1, alias="batchSize")) -> dict[str, Any]:
     with db.write_tx() as conn:
-        result = repository.batch_migrate(conn, batch_size)
+        # Manual batches stay available while paused and never flip the
+        # operator's running/paused state.
+        result = repository.batch_migrate(conn, batch_size, background=False)
     if worker_handle:
         worker_handle.kick()
     return result
@@ -224,8 +227,12 @@ def admin_batch(batch_size: int = Query(default=2, ge=1, alias="batchSize")) -> 
 
 @app.post("/admin/migration/start", tags=["admin 迁移管理"])
 def admin_start(batch_size: int = Query(default=2, ge=1, alias="batchSize")) -> dict[str, Any]:
-    with db.write_tx() as conn:
-        repository.set_migration_running(conn, True, batch_size)
+    try:
+        with db.write_tx() as conn:
+            repository.set_migration_running(conn, True, batch_size)
+    finally:
+        # Only release the in-flight interrupt once running=1 is committed.
+        repository.clear_pause_interrupt()
     if worker_handle:
         worker_handle.kick()
     with db.read_tx() as conn:
@@ -234,8 +241,16 @@ def admin_start(batch_size: int = Query(default=2, ge=1, alias="batchSize")) -> 
 
 @app.post("/admin/migration/pause", tags=["admin 迁移管理"])
 def admin_pause() -> dict[str, Any]:
-    with db.write_tx() as conn:
-        repository.set_migration_running(conn, False)
+    # Raise the in-flight flag BEFORE waiting for the write lock, so a batch
+    # that already started (and is holding the lock) sees the pause at its
+    # next row and rolls back its transaction.
+    repository.request_pause_interrupt()
+    try:
+        with db.write_tx() as conn:
+            repository.set_migration_running(conn, False)
+    finally:
+        # Only clear once the paused flag has been durably committed.
+        repository.clear_pause_interrupt()
     with db.read_tx() as conn:
         return repository.get_migration_state(conn)
 

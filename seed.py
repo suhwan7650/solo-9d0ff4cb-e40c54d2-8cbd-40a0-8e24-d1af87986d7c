@@ -39,7 +39,9 @@ def main() -> None:
         if args.reset:
             conn.execute("DELETE FROM policies")
             conn.execute("DELETE FROM migration_runs")
-            conn.execute("UPDATE migration_state SET running=0, last_name=NULL")
+            conn.execute(
+                "UPDATE migration_state SET running=0, paused=0, last_name=NULL"
+            )
             db.set_feature_flag(conn, "legacy_write_allowed", True)
 
         inserted: list[str] = []

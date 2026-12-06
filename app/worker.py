@@ -52,17 +52,24 @@ class MigrationWorker:
             try:
                 with db.write_tx(self.db_path) as conn:
                     state = repository.get_migration_state(conn)
-                    running = bool(state["running"])
+                    running = bool(state["running"]) and not repository.migration_paused(conn)
                     batch_size = state["batch_size"] or self.batch_size
                     if running and repository.count_legacy(conn) > 0:
-                        result = repository.batch_migrate(conn, batch_size)
+                        result = repository.batch_migrate(
+                            conn, batch_size, background=True
+                        )
                         log.info(
                             "batch done: migrated=%s conflicts=%s remaining=%s",
                             result["migrated"], result["conflicts"],
                             result["remaining_legacy"],
                         )
-                        if result["remaining_legacy"] == 0:
-                            repository.set_migration_running(conn, False)
+            except repository.MigrationPausedError:
+                # Operator paused before this batch got its turn.
+                log.info("migration paused; batch skipped")
+            except repository.MigrationAborted:
+                # Pause landed while this batch was running: its transaction
+                # (policy rewrites, state change and audit row) rolled back.
+                log.info("migration paused mid-batch; batch rolled back")
             except Exception:  # pragma: no cover - worker must not die
                 log.exception("migration batch failed; will retry")
             self._wake.clear()

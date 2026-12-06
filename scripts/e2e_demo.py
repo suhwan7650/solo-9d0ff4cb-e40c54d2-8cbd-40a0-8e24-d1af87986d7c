@@ -110,6 +110,14 @@ def v2_payload(name: str, cap: int) -> dict:
     }
 
 
+def add_legacy(count: int, prefix: str, cap: int = 500) -> None:
+    """Insert ``count`` fresh legacy-shaped rows straight into SQLite."""
+    subprocess.run(
+        [VENV_PY, "scripts/add_legacy_policy.py",
+         prefix, str(cap), "--db", str(DB), "--count", str(count)],
+        cwd=ROOT, check=True, capture_output=True)
+
+
 def main() -> int:
     if DB.exists():
         DB.unlink()
@@ -224,20 +232,22 @@ def main() -> int:
         print(f"    当前剩余旧格式策略: {legacy_left['legacyPolicyCount']} "
               f"{legacy_left['legacyPolicies']}")
 
-        step("6) 迁移未完成时杀掉进程，重启后续迁")
-        # Pause the worker so some legacy rows survive the kill (if already
-        # zero, seed a few more legacy rows to make the restart meaningful).
-        httpx.post(f"{BASE}/admin/migration/pause")
-        status = httpx.get(f"{BASE}/admin/decommission/status").json()
-        if status["legacyPolicyCount"] == 0:
-            for i in range(3):
-                subprocess.run(
-                    [VENV_PY, "scripts/add_legacy_policy.py",
-                     f"extra-legacy-{i}", "500", "--db", str(DB)],
-                    cwd=ROOT, check=True, capture_output=True)
+        step("6) 运行中杀掉进程，重启后续迁（未暂停）")
+        # Put the worker back in running mode, then insert legacy rows so the
+        # batches are deterministically slow enough to have rows pending when
+        # the process is killed mid-run.
+        httpx.post(f"{BASE}/admin/migration/start", params={"batchSize": 1})
+        add_legacy(8, "resume-extra")
+        time.sleep(0.1)
         before = httpx.get(f"{BASE}/admin/decommission/status").json()
         check("重启前确有未迁旧策略", before["legacyPolicyCount"] > 0,
               f"{before['legacyPolicyCount']} 条")
+        status = httpx.get(f"{BASE}/admin/migration/status").json()
+        before_runs = len(status["runs"])
+        check("重启前后台迁移处于运行态",
+              status["migration_state"]["running"] == 1
+              and status["migration_state"]["paused"] == 0,
+              json.dumps(status["migration_state"]))
         stop_server(proc)
         proc = None
 
@@ -250,7 +260,90 @@ def main() -> int:
             if remaining == 0:
                 break
             time.sleep(0.25)
-        check("重启后自动续迁并清零旧格式策略", remaining == 0,
+        check("运行中重启后自动续迁并清零旧格式策略", remaining == 0,
+              f"remaining={remaining}")
+        after = httpx.get(f"{BASE}/admin/migration/status").json()
+        check("续迁沿用已持久化的批次大小 1",
+              after["migration_state"]["batch_size"] == 1,
+              json.dumps(after["migration_state"]))
+        check("续迁新增了后台批次审计记录",
+              len(after["runs"]) > before_runs,
+              f"{before_runs} -> {len(after['runs'])}")
+
+        step("7) 暂停：后台立刻停、手动仍可迁一批、重启保持暂停")
+        add_legacy(12, "pause-extra")
+        httpx.post(f"{BASE}/admin/migration/start", params={"batchSize": 2})
+        time.sleep(0.15)  # let the worker get a batch in flight / keep going
+        r = httpx.post(f"{BASE}/admin/migration/pause")
+        paused_state = r.json()
+        check("暂停接口返回 running=0 paused=1",
+              r.status_code == 200 and paused_state["running"] == 0
+              and paused_state["paused"] == 1, json.dumps(paused_state))
+        check("暂停时仍有未迁旧策略（便于观察后台是否继续跑）",
+              httpx.get(f"{BASE}/admin/decommission/status").json()
+              ["legacyPolicyCount"] > 0)
+
+        snap = httpx.get(f"{BASE}/admin/migration/status").json()
+        remaining_at_pause = snap["legacy_count"]
+        runs_at_pause = len(snap["runs"])
+        time.sleep(1.0)
+        after_pause = httpx.get(f"{BASE}/admin/migration/status").json()
+        check("暂停成功后后台不再提交任何策略改写",
+              after_pause["legacy_count"] == remaining_at_pause,
+              f"{remaining_at_pause} -> {after_pause['legacy_count']}")
+        check("暂停成功后后台不再追加批次记录",
+              len(after_pause["runs"]) == runs_at_pause,
+              f"{runs_at_pause} -> {len(after_pause['runs'])}")
+        check("查询状态显示迁移仍在暂停",
+              after_pause["migration_state"]["paused"] == 1
+              and after_pause["migration_state"]["running"] == 0)
+
+        r = httpx.post(f"{BASE}/admin/migration/batch", params={"batchSize": 2})
+        body = r.json()
+        check("暂停期间值班员仍可手动迁一批",
+              r.status_code == 200 and len(body["migrated"]) == 2
+              and body["remainingLegacy"] == remaining_at_pause - 2
+              and body["paused"] is True and body["running"] is False,
+              json.dumps(body))
+        time.sleep(0.8)
+        manual_after = httpx.get(f"{BASE}/admin/migration/status").json()
+        check("手动批之后后台依然不跑",
+              manual_after["legacy_count"] == body["remainingLegacy"]
+              and manual_after["migration_state"]["paused"] == 1)
+        check("手动批不把 running 打开",
+              httpx.get(f"{BASE}/admin/migration/status").json()
+              ["migration_state"]["running"] == 0)
+
+        manual_runs = len(manual_after["runs"])
+        manual_remaining = manual_after["legacy_count"]
+        stop_server(proc)
+        proc = None
+        proc = start_server(autostart=1)  # restart: autostart must not override pause
+        time.sleep(1.2)
+        restarted = httpx.get(f"{BASE}/admin/migration/status").json()
+        check("重启后仍保持暂停（paused=1 / running=0）",
+              restarted["migration_state"]["paused"] == 1
+              and restarted["migration_state"]["running"] == 0,
+              json.dumps(restarted["migration_state"]))
+        check("重启后后台没有续迁",
+              restarted["legacy_count"] == manual_remaining
+              and len(restarted["runs"]) == manual_runs,
+              f"legacy={manual_remaining}->{restarted['legacy_count']} "
+              f"runs={manual_runs}->{len(restarted['runs'])}")
+
+        r = httpx.post(f"{BASE}/admin/migration/start", params={"batchSize": 2})
+        check("显式 start 清除暂停并恢复 running",
+              r.status_code == 200 and r.json()["paused"] == 0
+              and r.json()["running"] == 1, json.dumps(r.json()))
+        deadline = time.time() + 15
+        remaining = -1
+        while time.time() < deadline:
+            remaining = httpx.get(f"{BASE}/admin/decommission/status").json()[
+                "legacyPolicyCount"]
+            if remaining == 0:
+                break
+            time.sleep(0.25)
+        check("显式 start 后后台把旧策略迁完", remaining == 0,
               f"remaining={remaining}")
         rows = httpx.get(f"{BASE}/api/v2/nodedrainpolicies").json()
         check("全部行存储均为 v2 形态",
@@ -261,12 +354,12 @@ def main() -> int:
         check("迁移审计记录已落库",
               len(httpx.get(f"{BASE}/admin/migration/status").json()["runs"]) > 0)
 
-        step("7) 清零后停用旧版入口")
+        step("8) 清零后停用旧版入口")
         r = httpx.post(f"{BASE}/admin/decommission/legacy")
         check("停用成功", r.status_code == 200
               and r.json()["legacyWriteAllowed"] is False, r.text)
 
-        step("8) 迟到的旧版写入被拒绝；v1 读 / v2 写照常")
+        step("9) 迟到的旧版写入被拒绝；v1 读 / v2 写照常")
         r = httpx.post(f"{BASE}/api/v1/nodedrainpolicies",
                        json=v1_payload("late-v1-write", 111))
         check("停用后 v1 POST 返回 410",
@@ -286,7 +379,7 @@ def main() -> int:
         check("v2 写仍然可用", r.status_code == 201
               and r.json()["spec"]["drainConfig"]["maxWaitSeconds"] == 555)
 
-        step("9) /docs 与 OpenAPI 文档")
+        step("10) /docs 与 OpenAPI 文档")
         check("/docs 可访问", httpx.get(f"{BASE}/docs").status_code == 200)
         spec = httpx.get(f"{BASE}/openapi.json").json()
         paths = set(spec["paths"])

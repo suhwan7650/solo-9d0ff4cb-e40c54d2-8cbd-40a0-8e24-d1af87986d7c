@@ -57,13 +57,16 @@ CREATE TABLE IF NOT EXISTS policies (
 CREATE TABLE IF NOT EXISTS migration_state (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
     running    INTEGER NOT NULL DEFAULT 0,
+    -- 1 = operator explicitly paused.  Unlike "never started" (running=0,
+    -- paused=0) this survives process restarts until an explicit start.
+    paused     INTEGER NOT NULL DEFAULT 0,
     batch_size INTEGER NOT NULL DEFAULT 2,
     last_name TEXT,
     last_run_at TEXT
 );
 
-INSERT OR IGNORE INTO migration_state (id, running, batch_size)
-VALUES (1, 0, 2);
+INSERT OR IGNORE INTO migration_state (id, running, paused, batch_size)
+VALUES (1, 0, 0, 2);
 
 CREATE TABLE IF NOT EXISTS feature_flags (
     flag        TEXT PRIMARY KEY,
@@ -85,6 +88,13 @@ CREATE TABLE IF NOT EXISTS migration_runs (
 
 def init_db(db_path: str | None = None) -> None:
     with connect(db_path) as conn:
+        # Upgrade an existing database that predates the ``paused`` column:
+        # CREATE TABLE IF NOT EXISTS leaves old tables untouched.
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(migration_state)")}
+        if cols and "paused" not in cols:
+            conn.execute(
+                "ALTER TABLE migration_state ADD COLUMN paused INTEGER NOT NULL DEFAULT 0"
+            )
         conn.executescript(SCHEMA)
         conn.execute(
             "INSERT OR IGNORE INTO feature_flags (flag, enabled, updated_at) "

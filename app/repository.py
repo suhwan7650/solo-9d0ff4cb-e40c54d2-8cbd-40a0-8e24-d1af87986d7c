@@ -7,6 +7,7 @@ after decommission cannot slip through even if it was parsed beforehand.
 """
 from __future__ import annotations
 
+import threading
 from typing import Any, Optional
 
 from app import db, normalizer
@@ -28,6 +29,41 @@ class LegacyPoliciesRemainingError(Exception):
     def __init__(self, names: list[str]):
         self.names = names
         super().__init__(f"{len(names)} legacy policy(ies) remain: {names}")
+
+
+class MigrationPausedError(Exception):
+    """A background batch was launched while the operator had paused migration."""
+
+
+class MigrationAborted(Exception):
+    """An in-flight batch noticed the pause signal and rolled itself back."""
+
+
+# --------------------------------------------------------------------------- #
+# Pause interrupt
+#
+# ``migration_state.paused`` is the durable gate for every *new* batch.  A
+# background batch that already holds the write transaction can additionally
+# be interrupted mid-flight: the pause request sets this event *before* it
+# waits for the write lock, each row checks it, and an interrupted batch
+# raises ``MigrationAborted`` so its whole transaction (policy rows, state
+# update and audit record) rolls back.  Manual batches ignore it.
+# --------------------------------------------------------------------------- #
+
+_pause_interrupt = threading.Event()
+
+
+def request_pause_interrupt() -> None:
+    _pause_interrupt.set()
+
+
+def clear_pause_interrupt() -> None:
+    _pause_interrupt.clear()
+
+
+def _check_pause_interrupt() -> None:
+    if _pause_interrupt.is_set():
+        raise MigrationAborted()
 
 
 # --------------------------------------------------------------------------- #
@@ -62,6 +98,18 @@ def count_legacy(conn) -> int:
 def get_migration_state(conn) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM migration_state WHERE id = 1").fetchone()
     return dict(row)
+
+
+def migration_paused(conn) -> bool:
+    """Return True while the operator's pause is in force.
+
+    ``paused`` is the durable operator intent; ``running=0`` alone can also
+    mean "finished" or "never started", so it must not be used for this gate.
+    """
+    row = conn.execute(
+        "SELECT paused FROM migration_state WHERE id = 1"
+    ).fetchone()
+    return bool(row and row["paused"])
 
 
 def list_runs(conn, limit: int = 20) -> list[dict[str, Any]]:
@@ -132,12 +180,26 @@ def upsert_policy(
     return get_policy(conn, name)
 
 
-def batch_migrate(conn, batch_size: int) -> dict[str, Any]:
+def batch_migrate(
+    conn, batch_size: int, *, background: bool = False
+) -> dict[str, Any]:
     """Re-store up to ``batch_size`` legacy rows in the v2 shape.
+
+    ``background=True`` marks a batch driven by the migration worker.  Such a
+    batch is refused outright while ``migration_state.paused=1`` and, if the
+    operator pauses after it has already begun, aborts at the next row check
+    so that neither the policy rewrites nor the audit row are committed.  A
+    manual batch (``background=False``) is always allowed and never touches
+    the ``running``/``paused`` operator intent.
 
     Rows that were rewritten by a concurrent API write between selection and
     update are reported as conflicts and left alone; their data is already v2.
     """
+    if background and migration_paused(conn):
+        raise MigrationPausedError()
+    if background:
+        _check_pause_interrupt()
+
     rows = conn.execute(
         "SELECT name, spec_json, resource_version FROM policies "
         "WHERE is_legacy = 1 ORDER BY name LIMIT ?",
@@ -149,6 +211,8 @@ def batch_migrate(conn, batch_size: int) -> dict[str, Any]:
     now = db.utc_now()
 
     for row in rows:
+        if background:
+            _check_pause_interrupt()
         name = row["name"]
         fresh = conn.execute(
             "SELECT spec_json, resource_version FROM policies WHERE name = ?",
@@ -174,23 +238,41 @@ def batch_migrate(conn, batch_size: int) -> dict[str, Any]:
         else:
             migrated.append(name)
 
+    # Last chance to honour a pause that landed while this batch was running:
+    # raising here rolls back every policy rewrite above as well.
+    if background:
+        _check_pause_interrupt()
+
     remaining = count_legacy(conn)
     last_name = migrated[-1] if migrated else (rows[-1]["name"] if rows else None)
-    conn.execute(
-        "UPDATE migration_state SET running = ?, batch_size = ?, last_name = ?, "
-        "last_run_at = ? WHERE id = 1",
-        (1 if remaining > 0 else 0, batch_size, last_name, now),
-    )
+    paused = migration_paused(conn)
+    if background:
+        # The worker owns the resume flag.  A manual batch must not resurrect
+        # a paused/finished background migration.
+        should_run = 1 if remaining > 0 and not paused else 0
+        conn.execute(
+            "UPDATE migration_state SET running = ?, batch_size = ?, last_name = ?, "
+            "last_run_at = ? WHERE id = 1",
+            (should_run, batch_size, last_name, now),
+        )
+    else:
+        conn.execute(
+            "UPDATE migration_state SET batch_size = ?, last_name = ?, "
+            "last_run_at = ? WHERE id = 1",
+            (batch_size, last_name, now),
+        )
     conn.execute(
         "INSERT INTO migration_runs (kind, candidates, migrated, conflicts, "
-        "remaining, finished_at) VALUES ('batch', ?, ?, ?, ?, ?)",
-        (len(rows), len(migrated), len(conflicts), remaining, now),
+        "remaining, finished_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ("batch-background" if background else "batch",
+         len(rows), len(migrated), len(conflicts), remaining, now),
     )
     return {
         "migrated": migrated,
         "conflicts": conflicts,
         "remaining_legacy": remaining,
-        "running": remaining > 0,
+        "running": bool(get_migration_state(conn)["running"]),
+        "paused": paused,
     }
 
 
@@ -207,22 +289,46 @@ def disable_legacy_writes(conn) -> dict[str, Any]:
     decommission_precheck(conn)
     db.set_feature_flag(conn, "legacy_write_allowed", False)
     conn.execute(
-        "UPDATE migration_state SET running = 0, last_run_at = ? WHERE id = 1",
+        "UPDATE migration_state SET running = 0, paused = 0, last_run_at = ? "
+        "WHERE id = 1",
         (db.utc_now(),),
     )
     return decommission_status(conn)
 
 
 def set_migration_running(conn, running: bool, batch_size: int | None = None) -> None:
+    """Explicit operator start / stop.
+
+    Starting clears the durable pause flag; pausing sets it.  The worker's
+    restart logic consults ``paused`` so a pause survives a process restart.
+    """
+    running_val = 1 if running else 0
+    paused_val = 0 if running else 1
     if batch_size is None:
         conn.execute(
-            "UPDATE migration_state SET running = ? WHERE id = 1",
-            (1 if running else 0,),
+            "UPDATE migration_state SET running = ?, paused = ? WHERE id = 1",
+            (running_val, paused_val),
         )
     else:
         conn.execute(
-            "UPDATE migration_state SET running = ?, batch_size = ? WHERE id = 1",
-            (1 if running else 0, batch_size),
+            "UPDATE migration_state SET running = ?, paused = ?, batch_size = ? "
+            "WHERE id = 1",
+            (running_val, paused_val, batch_size),
+        )
+
+
+def autostart_if_unpaused(conn) -> None:
+    """Restart hook: resume an unfinished migration unless it is paused.
+
+    ``running=1`` with legacy rows means the previous process died mid-run,
+    so resume.  ``paused=1`` always wins and is left untouched.  A first
+    automatic migration (running=0, paused=0, legacy rows present) also starts.
+    """
+    if migration_paused(conn):
+        return
+    if count_legacy(conn) > 0:
+        conn.execute(
+            "UPDATE migration_state SET running = 1, paused = 0 WHERE id = 1"
         )
 
 

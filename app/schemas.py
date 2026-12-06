@@ -128,3 +128,4 @@ class BatchResult(BaseModel):
     conflicts: list[str]
     remaining_legacy: int
     running: bool
+    paused: bool = False

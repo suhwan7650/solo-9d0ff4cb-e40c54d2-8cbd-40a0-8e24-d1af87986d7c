@@ -7,6 +7,9 @@
 - 迁移期间两个版本的 API 都能读、都能写；**任何写入落库时统一归一化为 v2**
 - 后台分批把历史旧策略改写为新格式，迁移过程中新写入的配置不被覆盖
 - 迁移进度全部持久化在 SQLite，**进程重启后自动接着处理未迁策略**
+- 值班员暂停后：后台批次立即停止且**暂停状态持久化**，重启也不会自动恢复；手动批次仍可用
+- 暂停成功后，已经在执行的后台批次会在提交前回滚，不留下策略改写或审计记录
+- 首次自动迁移、以及运行中（非暂停）重启仍会续迁；只有显式 `start` 才解除暂停
 - 仍存在旧格式策略时，停用旧版入口的请求会被拒绝并返回清单
 - 停用确认后，先前已到达但尚未落库的旧版写入，在事务内再次校验闸口并拒绝（HTTP 410）
 
@@ -25,7 +28,7 @@ scripts/
   e2e_demo.py            真实 HTTP 端到端实测（含杀进程重启、并发写、迟到写入）
   add_legacy_policy.py   演练辅助：直接插入一条旧格式行（不走 API）
 samples/          两份 CRD 样例（v1 / v2 的 JSON 形态）
-tests/            17 项 pytest（含多线程并发与重启续迁）
+tests/            24 项 pytest（含多线程并发、暂停/重启与在途批次回滚）
 Dockerfile, docker-compose.yml
 ```
 
@@ -41,8 +44,22 @@ Dockerfile, docker-compose.yml
 | `generation` | 面向客户端的期望版本（`?expectedGeneration=` 冲突返回 409） |
 | `migrated_at` | 该行完成 v2 改写的时间 |
 
-另有 `migration_state`（running / batch_size / last_name）、`migration_runs`（每批审计）、
+另有 `migration_state`（running / **paused** / batch_size / last_name）、`migration_runs`（每批审计）、
 `feature_flags`（`legacy_write_allowed` 闸口）。
+
+暂停语义：
+
+- `paused` 是值班员的显式意图，与 `running` 分开持久化。`running=0` 也可能表示
+  “已完成/从未启动”，因此不能用它判断暂停。
+- `POST /admin/migration/pause` 先置进程内中断标志，再取写锁提交 `paused=1`；
+  正在执行的后台批次在下一行检查处抛出 `MigrationAborted`，整个事务
+  （策略改写、`migration_state` 更新、`migration_runs` 审计）一起回滚，
+  因此暂停成功后既不会提交任何策略改写，也不会追加批次记录。
+- `POST /admin/migration/batch`（手动批次）不受暂停限制，且绝不修改
+  `running` / `paused`，所以暂停后依旧能迁一批而不会把后台重新打开。
+- 重启时只有 `paused=0` 才会自动续迁；`paused=1` 必须由
+  `POST /admin/migration/start` 显式解除。
+- 旧库升级时 `init_db` 会自动 `ALTER TABLE` 补上 `paused` 列（默认 0）。
 
 并发正确性要点：
 
@@ -58,8 +75,8 @@ Dockerfile, docker-compose.yml
 | GET/PUT | `/api/v1/nodedrainpolicies/{name}` | 同上，PUT 支持 `?expectedGeneration=` |
 | GET/POST | `/api/v2/nodedrainpolicies` | 新版入口；拒绝顶层 `maxWaitSeconds`（422） |
 | GET/PUT | `/api/v2/nodedrainpolicies/{name}` | 同上 |
-| POST | `/admin/migration/batch?batchSize=2` | 手动执行一批改写 |
-| POST | `/admin/migration/start` / `pause` | 后台工作线程开关 |
+| POST | `/admin/migration/batch?batchSize=2` | 手动执行一批改写（暂停中也可用，不改变运行状态） |
+| POST | `/admin/migration/start` / `pause` | 开始/暂停后台迁移；`pause` 持久化，重启后仍生效 |
 | GET | `/admin/migration/status` | 迁移状态与每批审计 |
 | GET | `/admin/decommission/status` | 闸口状态 + 旧格式策略清单 |
 | POST | `/admin/decommission/legacy` | 停用旧版写入口；有旧格式行则 409 并列清单 |
@@ -106,17 +123,26 @@ curl -s -X POST localhost:8000/api/v1/nodedrainpolicies \
 curl -s -X POST localhost:8000/api/v2/nodedrainpolicies \
   -H 'content-type: application/json' --data @samples/current-v2-nodedrainpolicy.yaml.json
 
-# 4. 清零后停用，迟到的 v1 写入被 410 拒绝
+# 4. 暂停后台；此时状态显示 paused，手动批次仍可执行
+curl -s -X POST localhost:8000/admin/migration/pause
+curl -s localhost:8000/admin/migration/status                  # paused=1, running=0
+curl -s -X POST "localhost:8000/admin/migration/batch?batchSize=2"
+docker compose restart                                        # 重启后仍是 paused=1
+curl -s -X POST "localhost:8000/admin/migration/start"        # 显式恢复后台
+
+# 5. 清零后停用，迟到的 v1 写入被 410 拒绝
 curl -s -X POST localhost:8000/admin/decommission/legacy
 ```
 
 ## 测试与实测
 
 ```bash
-.venv/bin/python -m pytest tests/ -q          # 17 项单元/并发/重启测试
-.venv/bin/python scripts/e2e_demo.py          # 22 项真实 HTTP 端到端实测
+.venv/bin/python -m pytest tests/ -q          # 24 项单元/并发/暂停/重启测试
+.venv/bin/python scripts/e2e_demo.py          # 37 项真实 HTTP 端到端实测
 ```
 
 实测覆盖：双版本读写、v2 拒绝旧形态、停用前置拒绝（附清单）、迁移批次与
-v1/v2 多线程并发改写（新配置不被覆盖）、SIGTERM 杀掉进程后新进程续迁清零、
-停用后迟到 v1 POST/PUT 返回 410 且未落库、`/docs` 与 OpenAPI 可访问。
+v1/v2 多线程并发改写（新配置不被覆盖）、运行中 SIGTERM 杀进程后新进程续迁清零、
+**暂停后后台不再提交改写/审计、暂停中手动批次可用、暂停状态跨重启保持、
+显式 start 才恢复**、停用后迟到 v1 POST/PUT 返回 410 且未落库、`/docs` 与
+OpenAPI 可访问。
